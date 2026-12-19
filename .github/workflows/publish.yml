@@ -1,0 +1,55 @@
+name: Publicar Alerta Costa para Android
+on:
+  push:
+    branches: ['incoming/*']
+    paths: ['android-update.json', 'alerta-costa.apk']
+
+permissions:
+  contents: write
+
+concurrency:
+  group: publish-android
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.event.deleted == false
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Verificar paquete, versión y firma oficial
+        run: |
+          set -euo pipefail
+          [[ "$GITHUB_REF_NAME" =~ ^incoming/([1-9][0-9]*)$ ]]
+          code="${BASH_REMATCH[1]}"
+          jq -e --argjson code "$code" '.versionCode == $code and .versionName == ("1.0." + ($code|tostring)) and (.sha256|test("^[a-f0-9]{64}$"))' android-update.json
+          echo "$(jq -r .sha256 android-update.json)  alerta-costa.apk" | sha256sum -c -
+          tools="$(find "$ANDROID_HOME/build-tools" -mindepth 1 -maxdepth 1 -type d | sort -V | tail -1)"
+          "$tools/apksigner" verify --print-certs alerta-costa.apk > "$RUNNER_TEMP/signers"
+          grep -Fx 'Signer #1 certificate SHA-256 digest: 1dc021be7838306f8bf3c846e7ec8192501907f40cc5531e4c3f1f830c069dc8' "$RUNNER_TEMP/signers"
+          "$tools/aapt" dump badging alerta-costa.apk > "$RUNNER_TEMP/badging"
+          grep -F "package: name='ar.alertacosta.app' versionCode='$code' versionName='1.0.$code'" "$RUNNER_TEMP/badging"
+      - name: Publicar APK y manifiesto juntos
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          code="$(jq -r .versionCode android-update.json)"
+          tag="v1.0.$code"
+          latest="$(gh release list --exclude-drafts --exclude-pre-releases --json tagName,isLatest --jq '.[] | select(.isLatest) | .tagName')"
+          if [[ -n "$latest" && "${latest##*.}" -gt "$code" ]]; then exit 0; fi
+          if [[ "$latest" != "$tag" ]]; then
+            jq -r '.releaseNotes[] | "- " + .' android-update.json > "$RUNNER_TEMP/notes"
+            gh release create "$tag" alerta-costa.apk android-update.json --target main --latest \
+              --title "Alerta Costa 1.0.$code" --notes-file "$RUNNER_TEMP/notes"
+          fi
+          gh release download "$tag" --dir "$RUNNER_TEMP/check"
+          cmp alerta-costa.apk "$RUNNER_TEMP/check/alerta-costa.apk"
+          cmp android-update.json "$RUNNER_TEMP/check/android-update.json"
+          # Only remove the temporary upload branch after verifying both assets.
+          ref="repos/$GITHUB_REPOSITORY/git/refs/heads/incoming/$code"
+          if [[ "$(gh api "$ref" --jq .object.sha)" == "$GITHUB_SHA" ]]; then
+            gh api --method DELETE "$ref"
+          fi
